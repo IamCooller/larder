@@ -46,8 +46,16 @@ from pathlib import Path
 import numpy as np
 
 EXPERT_MARK = ".switch_mlp."
+# Stacked routed experts: `switch_glu` is Gemma 4's name for the same SwitchGLU.
+STACKED = (EXPERT_MARK, ".switch_glu.")
 # One tensor per expert: prefix, expert, projection, part.
 PER_EXPERT = re.compile(r"^(?P<pre>.+)\.experts\.(?P<e>\d+)\.(?P<proj>[^.]+)\.(?P<part>weight|scales|biases)$")
+# Inkling 2: stacked experts with gate and up in one projection whose rows alternate (gate even, up odd), nvfp4 ones
+# with a global scale an expert; packed as gate, up and down records.
+FUSED = re.compile(r"^(?P<pre>.+\.mlp\.experts)\.(?P<proj>gate_up_proj|down_proj)\."
+                   r"(?P<part>weight|scales|biases|global_scale)$")
+FUSED_PARTS = ("weight", "scales", "biases", "global_scale")
+_NP = {"U32": np.uint32, "U8": np.uint8, "F32": np.float32, "BF16": np.uint16, "F16": np.float16}
 # The released conversion names the PLE shards `ngram_embedding.shards.K`;
 # the mlx-lm model file (PR #1788) names its modules `ngram_embedding.shard_K`.
 # Both forms are recognised, and the index is written in the module's form,
@@ -67,7 +75,7 @@ def module_key(base):
     elif base.startswith("language_model."):
         base = base[len("language_model."):]
     return _SHARDS.sub(r".ngram_embedding.shard_\1", base)
-DROP_PREFIXES = ("model.visual.", "visual.", "vision_tower.", "language_model.visual.")
+DROP_PREFIXES = ("model.visual.", "visual.", "vision_tower.", "language_model.visual.", "model.vision_tower.")
 
 
 def read_header(path):
@@ -90,6 +98,12 @@ def q_entry(hdr, base, group_size):
     w, sc = hdr.get(f"{base}.weight"), hdr.get(f"{base}.scales")
     if w is None or sc is None or w["dtype"] != "U32":
         return None
+    if sc["dtype"] == "U8":
+        # uint8 scales: nvfp4, mxfp4 and mxfp8 each allow one (bits, group size) pair, as mlx-lm's infer_quant_config.
+        for bits, gs, mode in ((4, 16, "nvfp4"), (4, 32, "mxfp4"), (8, 32, "mxfp8")):
+            if w["shape"][-1] * 32 // bits == sc["shape"][-1] * gs:
+                return {"group_size": gs, "bits": bits, "mode": mode}
+        return None
     bits = 32 * w["shape"][-1] // (sc["shape"][-1] * group_size)
     return {"group_size": group_size, "bits": bits}
 
@@ -106,8 +120,40 @@ def expert_groups(keys):
             if all(set(r) == set(PARTS) for r in ex.values())}
 
 
+def stacked(k):
+    return any(m in k for m in STACKED)
+
+
 def is_expert(k):
-    return EXPERT_MARK in k or PER_EXPERT.match(k) is not None
+    return stacked(k) or PER_EXPERT.match(k) is not None or FUSED.match(k) is not None
+
+
+def pack_fused(parts_at, dst, written, index, pre):
+    """Inkling 2's experts under `pre` as gate, up and down records, each record's parts in FUSED_PARTS order: the fused
+    gate_up's even rows are gate's and its odd rows up's, an expert's global scale goes into both. Returns bytes written."""
+    for name, src, rows in (("gate_proj", "gate_up_proj", slice(0, None, 2)),
+                            ("up_proj", "gate_up_proj", slice(1, None, 2)), ("down_proj", "down_proj", slice(None))):
+        metas = {p: parts_at[f"{pre}.{src}.{p}"] for p in FUSED_PARTS if f"{pre}.{src}.{p}" in parts_at}
+        n = metas["weight"][1]["shape"][0]
+        parts = []
+        for p, (f, m, data_off) in metas.items():
+            # A global scale is one value an expert, kept as a row of one so the engine's buffers stay 2-D.
+            shape = m["shape"][1:] or [1]
+            if p != "global_scale":
+                shape = [len(range(*rows.indices(shape[0])))] + shape[1:]
+            size = int(np.prod(shape, dtype=np.int64)) * np.dtype(_NP[m["dtype"]]).itemsize
+            parts.append({"name": p, "bytes": size, "shape": shape, "dtype": m["dtype"]})
+        stride = sum(p["bytes"] for p in parts)
+        index[module_key(f"{pre}.{name}")] = {"offset": written, "stride": stride, "n_experts": n, "parts": parts}
+        for e in range(n):
+            for p, (f, m, data_off) in metas.items():
+                lo, hi = m["data_offsets"]
+                rb = (hi - lo) // n
+                f.seek(data_off + lo + e * rb)
+                a = np.frombuffer(f.read(rb), dtype=_NP[m["dtype"]]).reshape(m["shape"][1:])
+                dst.write((a[rows] if a.ndim else a).tobytes())
+        written += n * stride
+    return written
 
 
 def pack_triples(parts_at, dst, written, index, bases, members=None):
@@ -251,6 +297,8 @@ def main():
     args = ap.parse_args()
 
     import mlx.core as mx
+    # Past the page cache where macOS allows it, since a 15 GB pack through it swapped other processes' pages out on a 16 GB Mac.
+    from repack import _nocache
     out = Path(os.path.expanduser(args.out))
     out.mkdir(parents=True, exist_ok=True)
     small = ["config.json", "model.safetensors.index.json", "tokenizer.json",
@@ -328,14 +376,24 @@ def main():
     # needs each shard's bytes: a shard is deleted only after that point.
     shard_pos = {sh: i for i, sh in enumerate(shards)}
 
+    # Inkling 2: a layer's fused expert keys, packed with the shard that holds its gate_up weight.
+    fused = {}
+    for k in wm:
+        m = FUSED.match(k)
+        if m:
+            fused.setdefault(m["pre"], []).append(k)
+
     def triple_shards(base):
         if base in members:
             return {wm[k] for rec in members[base] for k in rec.values()}
+        if base in fused:
+            return {wm[k] for k in fused[base]}
         return {wm[f"{base}.{p}"] for p in PARTS if f"{base}.{p}" in wm}
     last_use = {sh: i for i, sh in enumerate(shards)}
     firsts = {members[b][0]["weight"]: b for b in members}
+    firsts.update({f"{pre}.gate_up_proj.weight": pre for pre in fused})
     for k in wm:
-        if k.endswith(".weight") and (EXPERT_MARK in k or PLE_MARK in k or k in firsts):
+        if k.endswith(".weight") and (stacked(k) or PLE_MARK in k or k in firsts):
             base = firsts.get(k) or k[:-len(".weight")]
             here = shard_pos[wm[k]]
             for other in triple_shards(base):
@@ -346,11 +404,11 @@ def main():
         if sh not in opened:
             path = fetch(sh)
             hdr, data_off = read_header(path)
-            opened[sh] = (open(path, "rb"), hdr, data_off, path)
+            opened[sh] = (_nocache(open(path, "rb")), hdr, data_off, path)
         return opened[sh]
 
     def reopen(name, size):
-        f = open(out / name, "r+b" if state is not None and (out / name).exists() else "wb")
+        f = _nocache(open(out / name, "r+b" if state is not None and (out / name).exists() else "wb"))
         f.truncate(size)
         f.seek(size)
         return f
@@ -364,16 +422,20 @@ def main():
             f, hdr, data_off, path = get(sh)
             keys = [k for k in hdr if k != "__metadata__"]
             exp_bases = [] if args.skip_experts else sorted(
-                {k[:-len(".weight")] for k in keys if k.endswith(".weight") and EXPERT_MARK in k}
+                {k[:-len(".weight")] for k in keys if k.endswith(".weight") and stacked(k)}
                 | {firsts[k] for k in keys if k in firsts})
             ple_bases = sorted({k[:-len(".weight")] for k in keys if k.endswith(".weight") and PLE_MARK in k})
+            fused_bases = [b for b in exp_bases if b in fused]
+            exp_bases = [b for b in exp_bases if b not in fused]
             parts_at = {}
-            for b in exp_bases + ple_bases:
+            for b in exp_bases + ple_bases + fused_bases:
                 for key in ([k for rec in members[b] for k in rec.values()] if b in members
-                            else [f"{b}.{p}" for p in PARTS]):
+                            else fused[b] if b in fused else [f"{b}.{p}" for p in PARTS]):
                     of, ohdr, ooff, _ = get(wm[key])
                     parts_at[key] = (of, ohdr[key], ooff)
             exp_written = pack_triples(parts_at, fe, exp_written, exp_index, exp_bases, members)
+            for b in fused_bases:
+                exp_written = pack_fused(parts_at, fe, exp_written, exp_index, b)
             ple_written = pack_triples(parts_at, fp, ple_written, ple_index, ple_bases)
             # Under both namings: mlx_lm's loader compares the MODULE path
             # (post-sanitize) with config["quantization"], and a stripped
@@ -383,9 +445,12 @@ def main():
             heads = {b: {p: parts_at[r[p]][1] for p in PARTS}
                      for b, r in ((b, members[b][0] if b in members else
                                    {p: f"{b}.{p}" for p in PARTS}) for b in exp_bases + ple_bases)}
+            heads.update({f"{b}.{proj}": {p: parts_at[f"{b}.{proj}.{p}"][1] for p in ("weight", "scales")}
+                          for b in fused_bases for proj in ("gate_up_proj", "down_proj")})
+            exp_bases += fused_bases
             if args.skip_experts:
                 heads.update({k[:-len(".weight")]: {p: fh.get(k[:-len("weight")] + p) for p in PARTS}
-                              for k in fh if k.endswith(".weight") and EXPERT_MARK in k})
+                              for k in fh if k.endswith(".weight") and stacked(k)})
                 heads.update({b: {p: fh[ex[0][p]] for p in PARTS} for b, ex in expert_groups(fh).items()})
             for b, h in heads.items():
                 e = q_entry({f"{b}.{p}": m for p, m in h.items() if m}, b, g)

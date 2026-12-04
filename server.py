@@ -46,6 +46,7 @@ import machine                      # the live conditions the speed depends on
 import share                        # the local-only rule this server and the share proxy apply
 import stream_fast
 from memory_core import clone_cache_keeping_gap
+from tools import ThinkSplit, split_think  # noqa: F401  (anthropic_api reads them here)
 from moe_stream import TILE_ROWS, StreamingLLM
 from mtp import DEFAULT_MTP
 from sampler import Sampling
@@ -930,49 +931,6 @@ def clean_messages(messages, vision=False):
     return out
 
 
-class ThinkSplit:
-    """A reply that starts inside the think block, cut at </think> while its
-    pieces arrive: feed() returns the (reasoning, answer) text to send now,
-    flush() the reasoning still held back at the end."""
-    END = "</think>"
-
-    def __init__(self):
-        self.held, self.done, self.lead = "", False, True   # lead: the newlines after </think>
-
-    def feed(self, piece):
-        if self.done:
-            return "", self._answer(piece)
-        self.held += piece
-        i = self.held.find(self.END)
-        if i >= 0:
-            reasoning, rest = self.held[:i], self.held[i + len(self.END):]
-            self.held, self.done = "", True
-            return reasoning, self._answer(rest)
-        # A tail that could be the start of </think> waits for the next piece.
-        k = next((k for k in range(min(len(self.END) - 1, len(self.held)), 0, -1)
-                  if self.held.endswith(self.END[:k])), 0)
-        out, self.held = self.held[:len(self.held) - k], self.held[len(self.held) - k:]
-        return out, ""
-
-    def _answer(self, text):
-        if self.lead:
-            text = text.lstrip("\n")
-            self.lead = not text
-        return text
-
-    def flush(self):
-        out, self.held = self.held, ""
-        return out
-
-
-def split_think(text):
-    """(reasoning, answer) of a whole reply that starts inside the think block;
-    a reply cut before </think> is all reasoning."""
-    sp = ThinkSplit()
-    reasoning, answer = sp.feed(text)
-    return (reasoning + sp.flush()).strip(), answer
-
-
 def with_call_ids(calls, req_id):
     """Ids unique to this reply. tools.parse names a call by its place in the
     reply (call_0_name), the same on every turn, and a client keeps its tool
@@ -1337,8 +1295,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # Without tools the reply is the client's verbatim, so a client that keeps its own tool sheet in the prompt never gets content "" and finish "stop" from a block the parser cannot read.
             reasoning = None
-            if think_on:
-                reasoning, text = split_think(text)
+            marks = getattr(self.host.llm, "marks", None)
+            if think_on or marks:
+                reasoning, text = split_think(text, marks)
             if tools:
                 import tools as toolfmt      # deferred, like kvmem below
                 content, calls = toolfmt.parse(text, tools)
@@ -1418,14 +1377,16 @@ class Handler(BaseHTTPRequestHandler):
                              "finish_reason": finish_reason}],
             })
 
+        # Inkling 2's replies carry its message markers whether or not it thinks: they are split out every time.
+        marks = getattr(self.host.llm, "marks", None)
         try:
             if tools:
                 # A tool-enabled request is collected and sent as one delta, since a client cannot act on half a call; known limit: stream the prefix before the first "<tool_call" if an application needs tokens and tools.
                 import tools as toolfmt
                 whole = first + "".join(pieces)
                 reasoning = None
-                if think_on:
-                    reasoning, whole = split_think(whole)
+                if think_on or marks:
+                    reasoning, whole = split_think(whole, marks)
                 content, calls = toolfmt.parse(whole, tools)
                 delta = {"role": "assistant", "content": content or None}
                 if reasoning:
@@ -1441,7 +1402,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 # Thinking on: the reply starts inside the think block, and
                 # its text before </think> goes out as reasoning_content.
-                split = ThinkSplit() if think_on else None
+                split = ThinkSplit(marks) if think_on or marks else None
 
                 def emit(piece):
                     if split is None:
@@ -1459,9 +1420,11 @@ class Handler(BaseHTTPRequestHandler):
                 for piece in pieces:
                     emit(piece)
                     self.wfile.flush()
-                rest = split.flush() if split else ""
+                rest, tail = split.flush() if split else ("", "")
                 if rest:
                     self.wfile.write(chunk({"reasoning_content": rest}))
+                if tail:
+                    self.wfile.write(chunk({"content": tail}))
                 self.wfile.write(chunk(
                     {}, finish_reason=self._finish_reason([], info, max_tokens)))
             usage = self._usage(info)

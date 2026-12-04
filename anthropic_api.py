@@ -226,9 +226,10 @@ class StopCut:
 class Reply:
     """A reply's text pieces as ("thinking", text) and ("text", text) items while they arrive, then one ("tool_use", block) per call the parser finds in the whole answer."""
 
-    def __init__(self, srv, req):
+    def __init__(self, srv, req, marks=None):
         self.req = req
-        self.think = srv.ThinkSplit() if req.think else None
+        # Inkling 2's replies carry its message markers whether or not it thinks: they are split out every time.
+        self.think = srv.ThinkSplit(marks) if req.think or marks else None
         self.cut = StopCut(req.stops)
         self.answer = []    # kept whole when tools are listed, since a client cannot act on half a call
 
@@ -237,7 +238,8 @@ class Reply:
         return self._items(reasoning, self.cut.feed(text))
 
     def finish(self):
-        items = self._items(self.think.flush() if self.think else "", self.cut.flush())
+        reasoning, text = self.think.flush() if self.think else ("", "")
+        items = self._items(reasoning, (self.cut.feed(text) if text else "") + self.cut.flush())
         if self.req.tools:
             text, calls = toolfmt.parse("".join(self.answer), self.req.tools)
             if text:
@@ -323,7 +325,7 @@ def start(h, req, info, streaming):
 def respond(h, srv, req):
     """A whole reply as one message object; stop sequences read the stream so they can end the turn early."""
     info, items, pieces = {}, [], 0
-    reply = Reply(srv, req)
+    reply = Reply(srv, req, getattr(h.host.llm, "marks", None))
     try:
         source = start(h, req, info, streaming=bool(req.stops))
         for piece in source:
@@ -400,7 +402,8 @@ def stream(h, srv, req):
     def write(kind, data):
         h.wfile.write(event(kind, data))
 
-    q, stop, reply, items, pieces = queue.Queue(), threading.Event(), Reply(srv, req), [], 0
+    q, stop, reply, items, pieces = (queue.Queue(), threading.Event(), Reply(srv, req, getattr(h.host.llm, "marks", None)),
+                                     [], 0)
     blocks = Blocks(write)
     try:
         write("message_start", {"message": {
@@ -464,7 +467,8 @@ def count_tokens(h, req):
         messages = toolfmt.for_template(messages)
     try:
         try:
-            effort = {"reasoning_effort": req.think} if isinstance(req.think, str) else {}
+            effort = ({"reasoning_effort": req.think} if isinstance(req.think, str)
+                      else {"reasoning_effort": "none"} if not req.think and toolfmt.effort_only(tok) else {})
             text = tok.apply_chat_template(messages, enable_thinking=bool(req.think), **effort, **kw)
         except TypeError:
             text = tok.apply_chat_template(messages, **kw)

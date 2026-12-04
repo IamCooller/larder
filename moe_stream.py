@@ -11,7 +11,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx_lm
 from mlx_lm.generate import generate_step, speculative_generate_step
-from mlx_lm.models.cache import (ArraysCache, KVCache, can_trim_prompt_cache,
+from mlx_lm.models.cache import (ArraysCache, KVCache, RotatingKVCache, can_trim_prompt_cache,
                                 make_prompt_cache, trim_prompt_cache)
 
 import defaults
@@ -50,6 +50,11 @@ MLX_CACHE_GB = 0.05
 def _has_recurrent(cache):
     """Whether a cache carries a GatedDeltaNet-style state beside its K/V."""
     return any(isinstance(c, ArraysCache) for c in cache)
+
+
+def _windowed(cache):
+    """Whether a cache has sliding-window layers, which past their window cannot give positions back."""
+    return any(isinstance(c, RotatingKVCache) for c in stream_fast._flat(cache))
 
 
 def _mlx_prefill_step(lib=generate_step):
@@ -177,6 +182,9 @@ class StreamingLLM:
     # Function definitions for the current conversation, set per stream(messages=)
     # call, on the class because the toy engines skip __init__.
     _tools = None
+    # The checkpoint's reply markers (tools.reply_marks) and the last raw reply, on the class for the same reason.
+    marks = None
+    _last_raw = ""
     # The SSD directory of prefilled fronts written by _build_front and read back by
     # _reuse_front, shared by every engine with the same fingerprint or private to
     # this one without one (pcache.front_dir).
@@ -402,6 +410,9 @@ class StreamingLLM:
             fixed=stream_fast.whole_layer_bytes(self.model))
         import chunkattn
         chunkattn.install(self.model)
+        # Metal: the scores of an attention layer chunkattn leaves to stock (Gemma 4's) count in a streamed MoE's prefill plan.
+        stream_fast.set_prefill_scores(chunkattn.scores_slope(self.model)
+                                       if rows and stream_fast.BACKEND == "metal" else None)
         import qsa_tiles
         qsa_tiles.install(MLX_CACHE_GB)
         # What one layer's prefill attention materialises at this model's
@@ -440,6 +451,11 @@ class StreamingLLM:
         # mx.get_active_memory(), and that has to already include the skeleton
         # or it undercounts held_gb and prints a budget roomier than it is.
         mx.eval(self.model.parameters())
+        if rows and not mem_peak_gb and stream_fast.BACKEND == "metal":
+            # Inkling 2: the plan's line measured on two real passes, the dense weights loaded above (prefill_line).
+            line = stream_fast.prefill_line(self.model)
+            if line:
+                stream_fast.set_prefill_line(*line)
         if mem_peak_gb and streamed:
             # A PEAK budget, what Activity Monitor shows: the experts move into one
             # shared store whose pool is sized from the budget live, and --resident and
@@ -531,8 +547,16 @@ class StreamingLLM:
         # __new__ and reaches this class through _setup_chat alone.
         # __init__ installs the speculator immediately after calling this.
         self._spec = None
+        # Inkling 2's message markers (toolfmt.reply_marks): its assistant turns are kept split, as its template takes them back.
+        self.marks = toolfmt.reply_marks(self.tokenizer, getattr(self, "model_path", None) or "")
+        self._last_raw = ""
         self._tpl = self._learn_template()
         self._stub, self._stub_ids = self._learn_stub()
+        if (stub in ("slice", "refeed") and self._stub_ids and getattr(self, "model", None) is not None
+                and _windowed(make_prompt_cache(self.model))):
+            # Both modes cut or restore the stub's positions, which a sliding-window layer cannot.
+            note(f"  stub={stub}: this model has sliding-window caches, so the stub stays (keep)")
+            self.stub_mode = stub = "keep"
         if stub != "keep" and not self._stub_ids:
             # Silence here would be the worst outcome: a run that reports
             # `--stub refeed` and behaves exactly like `keep`.
@@ -651,8 +675,7 @@ class StreamingLLM:
                 # A pass on an empty cache measures the rate the budget
                 # plans with (prefill_fit); attention's transient, capped at
                 # the room on a longer cache, stays out of it.
-                measure = (fit is not None and n >= 4096
-                           and not any(getattr(c, "offset", 0) for c in self._cache))
+                measure = (fit is not None and n >= 4096 and not stream_fast._keys(self._cache))
                 if measure:
                     mx.reset_peak_memory()
                     a0 = mx.get_active_memory()
@@ -833,6 +856,9 @@ class StreamingLLM:
             # iterates them as a mapping, reshaped here so every caller gets it.
             hist = toolfmt.for_template(hist)
         effort = getattr(self, "effort", None) if self.thinking else None
+        if not self.thinking and toolfmt.effort_only(self.tokenizer):
+            # Inkling 2's template thinks unless reasoning_effort says "none", and it has no enable_thinking.
+            effort = "none"
         try:
             return self.tokenizer.apply_chat_template(
                 hist, enable_thinking=self.thinking, **({"reasoning_effort": effort} if effort else {}), **kw)
@@ -847,8 +873,25 @@ class StreamingLLM:
         user = toolfmt.escape(user, self.tokenizer)
         if first_turn:
             return t["head"] + user + t["tail"], False
-        # `between` opens with whatever closes an assistant turn.
-        return t["between"] + user + t["tail"], False
+        # `between` opens with whatever closes an assistant turn, less the markers the reply closed itself with (Inkling 2's).
+        return t["between"][self._closed(t["between"]):] + user + t["tail"], False
+
+    def _closed(self, between):
+        """How much of `between`'s leading markers the last reply already ended with: always 0 but on a marks template."""
+        if not self.marks:
+            return 0
+        cuts, p, rx = [0], 0, toolfmt.ThinkSplit(self.marks).rx
+        while (m := rx.match(between, p)) is not None:
+            p = m.end()
+            cuts.append(p)
+        return max(c for c in cuts if self._last_raw.endswith(between[:c]))
+
+    def _assistant(self, text):
+        """The history entry of a reply: as it came, or on a marks template its reasoning and answer apart."""
+        if not self.marks:
+            return {"role": "assistant", "content": text}
+        reasoning, content = toolfmt.split_think(text, self.marks)
+        return {"role": "assistant", "content": content, **({"reasoning_content": reasoning} if reasoning else {})}
 
     def _continue_chunk(self, messages, mark="\u0001c\u0001"):
         """Render a whole messages list as a continuation of the cached turn by cutting it
@@ -1046,7 +1089,7 @@ class StreamingLLM:
     def shadow(self, messages, tools=None, stop=None):
         """Prefill now, while the user reads, the history the next user message will
         render, as a kept conversation of its own."""
-        if not (self.reuse and self._budget is None and self._convs
+        if not (self.reuse and self._budget is None and self._convs and not _windowed(self._cache)
                 and self._draft_model is None and stream_fast.prefill_stoppable(self.model)):
             return None
         # An image's ids are its token count in pads, which only a request's
@@ -1237,7 +1280,7 @@ class StreamingLLM:
         keep = (self.reuse and (self._budget is None or self._room_ok or first)
                 and messages is not None
                 and resume is None and reply is None
-                and all(isinstance(c, (KVCache, ArraysCache)) for c in self._cache))
+                and all(isinstance(c, (KVCache, ArraysCache, RotatingKVCache)) for c in self._cache))
         if not keep:
             self._convs = tuple(c for c in self._convs if c["cache"] is not self._cache)
         self._pieces, self._parked, self._dropped, self._resumed = (), 0, 0, None
@@ -1383,7 +1426,8 @@ class StreamingLLM:
         # Grammar-forced rows (forced_rows.py) ride a verify pass that is already
         # running, or one of their own through spec.ForcedSpeculator, which pays or not
         # by turn (ForcedPolicy).
-        forcer_ok = cap is None and (draft is not None or bool(gen_prompt))
+        # Off on sliding-window caches: a rejected row is rolled back by trimming, which they refuse past their window.
+        forcer_ok = cap is None and (draft is not None or bool(gen_prompt)) and not _windowed(self._cache)
         forcer = (forced_rows.make(self.tokenizer, self._tools, response_format)
                   if forcer_ok else None)
         if forcer is not None and reply is not None:
@@ -1446,7 +1490,9 @@ class StreamingLLM:
                         gen_prompt = gen_prompt[ahead:]
                     held = spec._snapshot(self._cache)
                 mark = (cut, held, messages[-1].get("role") == "user")
-        elif draft is None and sp is None and len(gen_prompt) > MIN_PIECE:
+        # A kept conversation without recurrent layers (Gemma 4) has prefilled nothing above, so its long prompt is planned here too.
+        if (draft is None and sp is None and len(gen_prompt) > MIN_PIECE
+                and not (keep and _has_recurrent(self._cache))):
             fit = stream_fast.prefill_fit(self._cache)
             if fit is not None and fit < len(gen_prompt):
                 # Over the prefill budget, which mlx_lm's own prefill knows
@@ -1730,7 +1776,8 @@ class StreamingLLM:
                 forced_accepted=(mtp.forced_accepted if mtp is not None else
                                  spec_draft.STATS["forced_accepted"]
                                  - d0["forced_accepted"]))
-        self.history.append({"role": "assistant", "content": "".join(parts)})
+        self._last_raw = "".join(parts)
+        self.history.append(self._assistant(self._last_raw))
         # Give MLX's freed buffers back while the server idles, with the last response
         # dropped first so its logprobs are not freed into the cache on return.
         del resp
