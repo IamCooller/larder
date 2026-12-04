@@ -262,6 +262,10 @@ def _plain(back, s):
 
 def encode(tok, text, add_special_tokens=True):
     """The ids of a render made from `escape`d messages: `tok.encode(text)`, with each placeholder's string as plain text."""
+    bos = getattr(tok, "bos_token", None)
+    if add_special_tokens and bos and text.startswith(bos):
+        # A template that writes its own BOS (Gemma 4's) would get a second one from the post-processor.
+        add_special_tokens = False
     added = _added(tok) if "\ufdd0" in text else None
     if not added:
         return tok.encode(text) if add_special_tokens else tok.encode(text, add_special_tokens=False)
@@ -363,6 +367,101 @@ def demo():
 
     print("tools: parse, multi-line values, several calls, type coercion, "
           "template shaping and plain text all hold")
+
+
+class ThinkSplit:
+    """A reply cut into reasoning and answer while its pieces arrive: feed() returns the (reasoning, answer) text to send
+    now, flush() the (reasoning, answer) still held back at the end. By default the reply starts inside a think block cut
+    at </think>; with `marks` (reply_marks: {special token: "reasoning", "content" or None}) each marker is dropped and
+    sends the text after it to its side, None meaning markup, as Inkling 2's messages open and close."""
+    END = "</think>"
+
+    def __init__(self, marks=None):
+        self.held, self.done, self.lead = "", False, True   # lead: the newlines after </think>
+        self.marks = marks
+        if marks is not None:
+            self.at = "content"
+            self.rx = re.compile("|".join(map(re.escape, sorted(marks, key=len, reverse=True))))
+            self.prefixes = {m[:k] for m in marks for k in range(1, len(m))}
+            self.longest = max(map(len, marks))
+
+    def feed(self, piece):
+        if self.marks is not None:
+            return self._feed_marks(piece)
+        if self.done:
+            return "", self._answer(piece)
+        self.held += piece
+        i = self.held.find(self.END)
+        if i >= 0:
+            reasoning, rest = self.held[:i], self.held[i + len(self.END):]
+            self.held, self.done = "", True
+            return reasoning, self._answer(rest)
+        # A tail that could be the start of </think> waits for the next piece.
+        k = next((k for k in range(min(len(self.END) - 1, len(self.held)), 0, -1)
+                  if self.held.endswith(self.END[:k])), 0)
+        out, self.held = self.held[:len(self.held) - k], self.held[len(self.held) - k:]
+        return out, ""
+
+    def _feed_marks(self, piece):
+        self.held += piece
+        out = {"reasoning": "", "content": ""}
+        while (m := self.rx.search(self.held)) is not None:
+            if self.at:
+                out[self.at] += self.held[:m.start()]
+            self.at, self.held = self.marks[m.group()], self.held[m.end():]
+        # A tail that could start a marker waits for the next piece.
+        k = next((k for k in range(min(self.longest - 1, len(self.held)), 0, -1)
+                  if self.held[-k:] in self.prefixes), 0)
+        if self.at:
+            out[self.at] += self.held[:len(self.held) - k]
+        self.held = self.held[len(self.held) - k:]
+        return out["reasoning"], out["content"]
+
+    def _answer(self, text):
+        if self.lead:
+            text = text.lstrip("\n")
+            self.lead = not text
+        return text
+
+    def flush(self):
+        held, self.held = self.held, ""
+        if self.marks is None:
+            return held, ""
+        return (held, "") if self.at == "reasoning" else ("", held) if self.at else ("", "")
+
+
+def split_think(text, marks=None):
+    """(reasoning, answer) of a whole reply (ThinkSplit); a reply cut before </think> is all reasoning."""
+    sp = ThinkSplit(marks)
+    reasoning, answer = sp.feed(text)
+    r, a = sp.flush()
+    return ((reasoning + r).strip() if marks is None else reasoning + r), answer + a
+
+
+def reply_marks(tokenizer, model_path):
+    """ThinkSplit's marks for a checkpoint whose tokenizer_config.json names its reply format (`response_template`,
+    Inkling 2's): a special token that opens a reasoning field, one that opens any other field, and every other special
+    token, which is markup; None for any other checkpoint."""
+    from pathlib import Path
+    try:
+        spec = json.loads((Path(model_path) / "tokenizer_config.json").read_text()).get("response_template")
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(spec, dict) or not isinstance(spec.get("fields"), dict):
+        return None
+    opens = [(re.compile(f["open_pattern"]), "reasoning" if name == "reasoning_content" else "content")
+             for name, f in spec["fields"].items() if isinstance(f, dict) and f.get("open_pattern")]
+    marks = {}
+    for t in (getattr(tokenizer, "added_tokens_decoder", None) or {}).values():
+        if getattr(t, "special", False):
+            marks[t.content] = next((side for rx, side in opens if rx.fullmatch(t.content)), None)
+    return marks if any(marks.values()) else None
+
+
+def effort_only(tok):
+    """Whether the chat template's only thinking switch is reasoning_effort (Inkling 2's), not enable_thinking."""
+    t = str(getattr(tok, "chat_template", None) or "")
+    return "reasoning_effort" in t and "enable_thinking" not in t
 
 
 if __name__ == "__main__":

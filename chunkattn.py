@@ -1065,6 +1065,43 @@ def _heads(m):
     return None
 
 
+def _dims(m):
+    """(Hq, Hkv, D) of an attention module, D named by its scale or, where the scale is 1 (Gemma 4), by its head_dim; None for any other module."""
+    heads = _heads(m)
+    if heads is None or not hasattr(m, "scale"):
+        return None
+    d = round(m.scale ** -2) if m.scale != 1.0 else getattr(m, "head_dim", None)
+    return (*heads, d) if d else None
+
+
+def scores_slope(model, dtype=mx.bfloat16):
+    """(per_row_key, per_row, per_key) bytes of one prefill pass's attention scores in the widest layer chunkattn leaves to stock, read as prefill_attn_slope reads them and kept on disk, or None when every attention layer is chunked or fused: the Metal prefill plan's attention term."""
+    shapes = sorted({s for s in map(_dims, model.modules()) if s is not None} - set(layout))
+    if not shapes:
+        return None
+    key = json.dumps(["scores", PROBE_V, mx.device_info()["device_name"], mx.__version__, shapes, str(dtype)])
+    path = LAYOUT_DIR / f"scores-{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
+    try:
+        return tuple(json.loads(path.read_text())["slope"]) or None
+    except (OSError, ValueError, KeyError):
+        pass
+    best = ()
+    for hq, hkv, d in shapes:
+        s = _slope_of(_sdpa_peaks(hq, hkv, d, dtype, SAMPLE_T, SAMPLE_N), SAMPLE_T, SAMPLE_N)
+        # The noise floor prefill_attn_slope uses: below half an element per head a shape fused and holds no scores.
+        if s[0] >= hq * dtype.size / 2 and s > best:
+            best = s
+    mx.clear_cache()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"slope": list(best), "key": key}))
+    except OSError:
+        pass
+    note(f"  prefill attention: stock scores in the plan, {best[0]:.1f} B/row/key (shapes {shapes})" if best
+         else f"  prefill attention: shapes {shapes} hold no scores")
+    return best or None
+
+
 def _attention_modules(model):
     """The python modules whose attention calls the shared sdpa helper, the
     (Hq, Hkv, D) of every attention layer found, and the activation dtype
@@ -1074,11 +1111,9 @@ def _attention_modules(model):
         mod = sys.modules.get(type(m).__module__)
         if mod is not None and hasattr(mod, "scaled_dot_product_attention"):
             mods.add(mod)
-        heads = _heads(m)
-        if heads is not None and hasattr(m, "scale"):
-            hq, hkv = heads
-            d = round(m.scale ** -2)
-            shapes.add((hq, hkv, d))
+        s = _dims(m)
+        if s is not None:
+            shapes.add(s)
             dtype = next((v.dtype for _, v in tree_flatten(m.parameters())
                           if v.dtype in (mx.float16, mx.bfloat16)), dtype)
     return mods, shapes, dtype

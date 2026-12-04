@@ -677,7 +677,8 @@ def main():
         for ch_ in text:
             for i, part in enumerate(sp.feed(ch_)):
                 got[i] += part
-        got[0] += sp.flush()
+        rest = sp.flush()
+        got[0], got[1] = got[0] + rest[0], got[1] + rest[1]
         want = ("Hmm, a < b </th and", "Done: <b>ok</b>")
         assert server.split_think(text) == want and (got[0].strip(), got[1]) == want, got
         assert server.split_think("only thoughts </thi") == ("only thoughts </thi", "")

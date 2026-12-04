@@ -6,6 +6,7 @@ import atexit
 import contextlib
 import hashlib
 import json
+import math
 import os
 import struct
 import sys
@@ -24,7 +25,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx_lm
 import numpy as np
-from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
+from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, make_prompt_cache
 
 import ane_experts
 import ane_overlap
@@ -484,21 +485,92 @@ CALIB_VERSION = 3
 # What a prefill pass of n positions grows MLX by (fixed + rate x n plus the KV caches' copy), with the fixed part the two whole-layer read-ahead sets and each pass on an empty cache measured by note_prefill and the line refitted.
 PREFILL_ROWS = 4.0
 _PREFILL_FIXED = 0.0
+_PREFILL_RATE = None    # bytes a position, measured (prefill_line), else the PREFILL_ROWS prior
 _PREFILL_SEEN = {}      # width of a measured pass -> the most MLX grew
 
 
 def set_prefill_budget_gb(gb, host_gb=0.0, row_elems=None, fixed=0.0):
-    global _PREFILL_BUDGET_GB, _PREFILL_HOST_GB, _PREFILL_ROW_ELEMS, _PREFILL_FIXED
+    global _PREFILL_BUDGET_GB, _PREFILL_HOST_GB, _PREFILL_ROW_ELEMS, _PREFILL_FIXED, _PREFILL_RATE
     _PREFILL_BUDGET_GB = gb
     _PREFILL_HOST_GB = host_gb
     _PREFILL_ROW_ELEMS = row_elems
     _PREFILL_FIXED = fixed
+    _PREFILL_RATE = None
+
+
+def set_prefill_line(fixed, rate):
+    """The plan's (fixed, per position) bytes from prefill_line, in place of the read-ahead sets and the rows prior."""
+    global _PREFILL_FIXED, _PREFILL_RATE
+    _PREFILL_FIXED, _PREFILL_RATE = fixed, rate
 
 
 def set_prefill_attention(attn):
     """(sdpa_per_row_key, indexer_per_row_key, per_row, per_key, sdpa_rows) bytes of one layer's prefill attention, from chunkattn.prefill_attn_slope at install."""
     global _PF_ATTN
     _PF_ATTN = attn
+
+
+# Metal: (per_row_key, per_row, per_key) bytes of the scores the widest attention layer chunkattn leaves to stock holds in a pass (chunkattn.scores_slope), or None, which prefill_fit counts.
+_PF_SCORES = None
+
+
+def set_prefill_scores(slope):
+    global _PF_SCORES
+    _PF_SCORES = slope or None
+
+
+def prefill_line(model, widths=(1024, 2048)):
+    """(fixed, per position) bytes a prefill pass on an empty cache grows MLX by on Inkling 2, from two real passes the
+    way moe_stream._prefill runs one, measured once with the dense weights loaded and kept on disk; None for any other
+    model. Its wide passes take stock's union route (one scratch a projection), never the two whole-layer read-ahead
+    sets whole_layer_bytes counts."""
+    global CACHE_ONLY
+    layers = model.layers
+    if not layers or not all(getattr(getattr(l, "mlp", None), "experts", None) is getattr(l.mlp, "switch_mlp", 0)
+                             for l in layers):
+        return None
+    cfg = getattr(getattr(model, "args", None), "text_config", None)
+    key = json.dumps(["passline", 1, mx.device_info()["device_name"], mx.__version__, cfg, list(widths)],
+                     sort_keys=True, default=str)
+    path = Path.home() / ".cache" / "moe-ssd-offload" / f"passline-{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
+    try:
+        return tuple(json.loads(path.read_text())["line"])
+    except (OSError, ValueError, KeyError):
+        pass
+    saved, grew = (dict(STATS), dict(TIMERS)), []
+    vocab = min(1000, getattr(getattr(model.args, "text", None), "vocab_size", 1000))
+    try:
+        for t in widths:
+            cache = make_prompt_cache(model)
+            mx.synchronize()
+            mx.clear_cache()
+            mx.reset_peak_memory()
+            a0 = mx.get_active_memory()
+            CACHE_ONLY = LAST_KV
+            try:
+                model(mx.array(np.arange(t) % vocab)[None], cache=cache)
+            finally:
+                CACHE_ONLY = False
+            mx.eval([cache_state(c) for c in cache])
+            grew.append(mx.get_peak_memory() - a0)
+            del cache
+            _WIDE_SCRATCH.clear()
+            _drop_layer_sets()
+    finally:
+        # The measure's reads stay out of the engine's /stats.
+        STATS.update(saved[0])
+        TIMERS.update(saved[1])
+        mx.clear_cache()
+    rate = max(0.0, (grew[1] - grew[0]) / (widths[1] - widths[0]))
+    line = (max(0.0, grew[1] - rate * widths[1]), rate)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"line": list(line), "grew": grew, "key": key}))
+    except OSError:
+        pass
+    note(f"  prefill plan: {line[0] / 1e9:.2f} GB + {rate / 1e3:.0f} KB a position (two real passes, {widths[0]} and "
+         f"{widths[1]} positions)", flush=True)
+    return line
 
 
 # MOE_LM_CHUNK and MOE_PIECE force a layer-major chunk width and piece size (stream_fast.set_lm_chunk), the golden harness's exactness check that a cut piece gives the whole pass's logits.
@@ -537,7 +609,7 @@ def prefill_room():
 
 def prefill_need():
     """(fixed, rate) bytes, the slope between the narrowest and the widest pass when they are 25% apart and over the sets otherwise, with the fixed part raised until the line covers every pass measured (12.3k ids grew 2.66 GB and 16.4k 3.09 GB on the 35B)."""
-    prior = PREFILL_ROWS * (_PREFILL_ROW_ELEMS or 0) * 2
+    prior = _PREFILL_RATE or PREFILL_ROWS * (_PREFILL_ROW_ELEMS or 0) * 2
     if not _PREFILL_SEEN:
         return _PREFILL_FIXED, prior
     seen = _PREFILL_SEEN
@@ -555,7 +627,22 @@ def prefill_fit(caches):
         return None
     _eval_caches(caches)
     fixed, rate = prefill_need()
-    return max(0, int((room - fixed - _copy(caches)) / rate))
+    if _PREFILL_RATE:
+        # The measured line's fixed part is the union route's scratch (prefill_line), which room already counts while held.
+        fixed = max(0.0, fixed - scratch_bytes())
+    if _PF_SCORES is None:
+        return max(0, int((room - fixed - _copy(caches)) / rate))
+    # Stock attention's scores grow with the pass's rows times every key they see, so the widest pass that fits solves a quadratic.
+    a, per_row, per_key = _PF_SCORES
+    k0 = _keys(caches)
+    b = a * k0 + per_row + per_key + rate
+    c = per_key * k0 - (room - fixed - _copy(caches))
+    return max(0, int((math.sqrt(b * b - 4 * a * c) - b) / (2 * a))) if c < 0 else 0
+
+
+def scratch_bytes():
+    """Bytes the wide passes' scratch (_wide_scratch) holds now."""
+    return sum(b.nbytes for _, _, bufs, _ in _WIDE_SCRATCH.values() for b in bufs)
 
 
 def note_prefill(n, grew):
@@ -2500,9 +2587,14 @@ def _probe_pass(bud, inputs, emb, a, m, stack, orig, args, kwargs):
     bud.close()
 
 
+def _flat(caches):
+    """The caches with each CacheList's own (Inkling 2's: a KV cache and a conv state a layer visit) in its place."""
+    return [x for c in caches for x in (c.caches if isinstance(c, CacheList) else (c,))]
+
+
 def _copy(caches):
     """What the KV caches among `caches` add to a pass beyond its positions' own bytes (MemBudget's copy), since mlx_lm grows a KV cache a step at a time by concatenating onto a copy that keeps the old buffer alive, so a pass can hold the largest one twice plus a step of every one (a toy decode crossing a step grew 1.58 MB where the largest cache alone was 0.79 MB)."""
-    kv = [c for c in caches if hasattr(c, "offset") and c.nbytes]
+    kv = [c for c in _flat(caches) if hasattr(c, "offset") and c.nbytes]
     # One step's bytes: a cache shorter than a step holds exactly one, since per used position the full step read 6x too big on a toy.
     return float(max((c.nbytes for c in kv), default=0)
                  + sum(c.step * c.nbytes / max(c.offset, c.step, 1)
@@ -2515,7 +2607,7 @@ def _eval_caches(caches):
 
 
 def _cache_arrays(caches):
-    return [a for c in caches
+    return [a for c in _flat(caches)
             for a in (c.cache if isinstance(c, ArraysCache)
                       else kv_host.pass_arrays(c) if getattr(c, "kv_host", False)
                       else (getattr(c, "keys", None), getattr(c, "values", None)))
@@ -2557,7 +2649,7 @@ def cache_state(c):
 
 def _keys(caches):
     """Positions `caches` already hold, the key count a pass's attention reads past its own rows (a recurrent cache has no offset and adds none)."""
-    return max((c.offset for c in caches if hasattr(c, "offset")), default=0)
+    return max((c.offset for c in _flat(caches) if hasattr(c, "offset")), default=0)
 
 
 def trim_kv(cache):
@@ -2590,11 +2682,48 @@ def _module_items(mod):
             yield from (x for x in c.values() if callable(getattr(x, "children", None)))
 
 
-_MOE_ATTRS = ("mlp", "block_sparse_moe")
+_MOE_ATTRS = ("mlp", "block_sparse_moe", "experts")
+
+
+class RoutedExperts(nn.Module):
+    """Gemma 4's `layer.experts` once streamed: the block at `switch_mlp` where the engine looks for every family's, combined as mlx_lm's gemma4_text.Experts does."""
+
+    def __init__(self, top_k):
+        super().__init__()
+        self.top_k = top_k
+
+    def __call__(self, x, top_k_indices, top_k_weights):
+        w = mx.expand_dims(top_k_weights, -1)
+        return (w * self.switch_mlp(x, top_k_indices)).sum(-2)
+
+
+def _layer_routed(layer):
+    """Gemma 4's layout before install: the router and the routed experts on the decoder layer itself, beside a dense mlp."""
+    return hasattr(layer, "router") and hasattr(getattr(layer, "experts", None), "switch_glu")
+
+
+class _FusedGLU:
+    """Inkling 2's experts as the gate, up and down a StreamingSwitchGLU is built from, since stream_pack splits the fused gate_up rows (gate even, up odd) into records of their own."""
+
+    def __init__(self, experts):
+        self.gate_proj = self.up_proj = experts.gate_up_proj
+        self.down_proj = experts.down_proj
+        act = experts.act_fn
+        self.activation = lambda up, gate: act(gate, up)
+
+
+def _layer_fused(layer):
+    """Inkling 2's layout before install: quantized experts under mlp.experts with gate and up in one projection."""
+    return hasattr(getattr(getattr(getattr(layer, "mlp", None), "experts", None), "gate_up_proj", None), "bits")
+
+
+def _gather_gs():
+    """Whether this MLX's gather_qmm takes an nvfp4 global scale (MLX 0.32.3 on), which Inkling 2's experts need."""
+    return "global_scale" in (mx.gather_qmm.__doc__ or "")
 
 
 def _moe_attr(layer):
-    """Name of the layer's MoE block (`mlp` on Qwen, DeepSeek, GLM and Ling, `block_sparse_moe` on MiniMax and Mixtral), None on a dense layer, looking through a CacheBiasedMoE wrapper that keeps the block under `.block`."""
+    """Name of the layer's MoE block (`mlp` on Qwen, DeepSeek, GLM and Ling, `block_sparse_moe` on MiniMax and Mixtral, `experts` on Gemma 4 once streamed), None on a dense layer, looking through a CacheBiasedMoE wrapper that keeps the block under `.block`."""
     for a in _MOE_ATTRS:
         m = getattr(layer, a, None)
         if hasattr(getattr(m, "block", m), "switch_mlp"):
@@ -3396,6 +3525,10 @@ def find_switch_mlp(layer, i):
         switch = getattr(getattr(layer, block, None), "switch_mlp", None)
         if switch is not None:
             return switch, f"model.layers.{i}.{block}.switch_mlp"
+    if _layer_routed(layer):
+        return layer.experts.switch_glu, f"model.layers.{i}.experts.switch_glu"
+    if _layer_fused(layer):
+        return _FusedGLU(layer.mlp.experts), f"model.layers.{i}.mlp.experts"
     return None, None
 
 
@@ -3785,7 +3918,15 @@ class StreamingSwitchLinear(nn.Module):
             meta = dict(packed["index"][key_prefix])
             meta["fd"] = packed["fd"].fileno()
             self._packed = meta
+        # Inkling 2's nvfp4 records end in the expert's global scale, which gather_qmm takes by name.
+        self._gs = bool(self._packed) and self._packed["parts"][-1]["name"] == "global_scale"
         self.freeze()
+
+    def qmm(self, x, parts, rhs, sort):
+        """gather_qmm over this projection's record parts at rows `rhs`."""
+        kw = {"global_scale": parts[-1].reshape(-1)} if self._gs else {}
+        return mx.gather_qmm(x, *(parts[:-1] if self._gs else parts), rhs_indices=rhs, transpose=True,
+                             group_size=self.group_size, bits=self.bits, mode=self.mode, sorted_indices=sort, **kw)
 
     def prepare(self, unique_ids, pos, sorted_indices):
         """Claim destinations and hand back the reads WITHOUT running them, which is what lets StreamingSwitchGLU issue gate, up and down as one wave (random 1.47 MB reads reach 4.37 GB/s at queue depth 1 and 7.08 GB/s at depth 8, while three sequential waves of top_k=4 never exceed depth 4)."""
@@ -4575,9 +4716,7 @@ class StreamingSwitchGLU(nn.Module):
         outs = []
         for p, b in zip(self._projs, bufs):
             src = x if len(outs) < 2 else self.activation(outs[1], outs[0])
-            outs.append(mx.gather_qmm(src, *b, rhs_indices=rhs, transpose=True,
-                                      group_size=p.group_size, bits=p.bits,
-                                      mode=p.mode, sorted_indices=sort))
+            outs.append(p.qmm(src, b, rhs, sort))
         return outs
 
     def _init_arena(self):
@@ -4867,6 +5006,8 @@ class StreamingSwitchGLU(nn.Module):
             self._bias_hook.refresh()
 
     _defer_wide_once = False
+    # Gemma 4 and Inkling 2 (install): the expert count of stock's one call, whose kernel choice a wide pass follows; 0 elsewhere.
+    _stock_experts = 0
     # Bumped whenever the arena and its slot table are dropped or rebuilt (resize, _init_arena): a deferred gather records the generation it read, and a different one at check time means the check has to treat the gather as a miss whatever the flag said.
     _arena_gen = 0
     # The residency the router saw before the claim, while a repaired layer is being recomputed (see CacheBiasedMoE.ranking and _defer_release), a plain object rather than a tuple because nn.Module.__setattr__ routes tuples into the module's own dict and tries to delattr a missing instance attribute.
@@ -5460,7 +5601,11 @@ class StreamingSwitchGLU(nn.Module):
             fused = None
         x_in = x
         x = mx.expand_dims(x, (-2, -3))
-        do_sort = indices.size >= SORT_MIN
+        do_sort = wide = indices.size >= SORT_MIN
+        # Gemma 4 off budget mode: a wide pass takes stock's kernel, per row below MLX's sorted-rhs line and the sorted union read above it.
+        union = bool(wide and self._stock_experts and self._budget is None)
+        if union:
+            do_sort = union = _takes_rhs(indices.size, self._stock_experts)
         idx, inv_order = indices, None
         if do_sort:
             # mlx_lm's _gather_sort, keeping `order` and the unsorted rows, so the wide paths gather each group's rows through them and the sorted copy of x (T*k rows) is never evaluated there.
@@ -5493,7 +5638,7 @@ class StreamingSwitchGLU(nn.Module):
 
         if _GOV is not None:
             # Positions this pass actually covers (1 for a decode step, k+1 for a batched draft-verification pass), so the governor's clock advances in tokens rather than calls, with `indices.shape[-1]` top_k whatever leading dims it carries.
-            _GOV.tick(do_sort, indices.size // indices.shape[-1])
+            _GOV.tick(wide, indices.size // indices.shape[-1])
 
         t = time.perf_counter()
         also = [top] if top is not None else None
@@ -5510,7 +5655,7 @@ class StreamingSwitchGLU(nn.Module):
         t = time.perf_counter()
         # Whatever the previous layer speculatively started must land before the arena is read or its slots reassigned.
         self._await_pending()
-        layer_arena = self._resident_ok() and len(unique_ids) <= self._cap
+        layer_arena = self._resident_ok() and len(unique_ids) <= self._cap and not union
         if bud is not None and (do_sort or not layer_arena):
             # Budget mode never allocates outside the store: a prefill (the tick's call, or wide enough for stock's sorted-rhs kernel) releases it and reads through it in groups, while anything else (a forced-rows or verify pass, a short turn suffix, a union wider than quota plus ring half) goes in rounds of what the quota and the ring hold and keeps the pool.
             STATS["need_block"] += 3 * len(unique_ids)
@@ -5532,7 +5677,7 @@ class StreamingSwitchGLU(nn.Module):
             if not NO_ASYNC:
                 mx.async_eval(y)
             return y
-        if not layer_arena and do_sort and self._projs[0]._packed is not None:
+        if not layer_arena and do_sort and self._projs[0]._packed is not None and not union:
             # The union does not fit the arena, so serve what IS resident from it and read only the rest, since the old wide path re-read the whole union from SSD, residents included (1183 rows a token against 498 on a small arena).
             # Not a prefill's union wider than a group, where the read-ahead has the whole layer and the residents' rows (thousands at 16k) went through the unsorted per-row kernel re-reading each expert's weights, while the grouped path gathers them sorted as mlx_lm's SwitchGLU does.
             split = (self._slot_np is not None
@@ -5590,9 +5735,7 @@ class StreamingSwitchGLU(nn.Module):
             outs = []
             for p, (bufs, r, srt, _) in zip(self._projs, prep):
                 src = x if len(outs) < 2 else self.activation(outs[1], outs[0])
-                outs.append(mx.gather_qmm(src, *bufs, rhs_indices=r, transpose=True,
-                                          group_size=p.group_size, bits=p.bits,
-                                          mode=p.mode, sorted_indices=srt))
+                outs.append(p.qmm(src, bufs, r, srt))
         y = outs[2]
         TIMERS["gemm"] += time.perf_counter() - t
 
@@ -5654,14 +5797,19 @@ def load_slim_aware(model_path, name):
     """Load a checkpoint whose expert tensors may live only in experts.bin, dropping load_weights' strict check because install() replaces every QuantizedSwitchLinear with a StreamingSwitchLinear before anything is evaluated, so the uninitialised parameters are discarded before they could be read."""
     idx = Path(model_path) / "model.safetensors.index.json"
     slim = ((Path(model_path) / "experts.bin").exists() and idx.exists()
-            and not any(".switch_mlp." in k
+            and not any(".switch_mlp." in k or ".switch_glu." in k
                         for k in json.loads(idx.read_text())["weight_map"]))
     if not slim:
         model, tokenizer = mlx_lm.load(name, lazy=True)
         return model, _lean_detokenizer(tokenizer), False
     from mlx_lm.utils import load_model, load_tokenizer
-    model, _ = load_model(Path(model_path), lazy=True, strict=False)
-    return model, _lean_detokenizer(load_tokenizer(Path(model_path))), True
+    model, cfg = load_model(Path(model_path), lazy=True, strict=False)
+    tok = load_tokenizer(Path(model_path))
+    eos = cfg.get("eos_token_id")
+    if eos is not None and any(_layer_routed(l) for l in model.layers):
+        # Gemma 4 ends a turn on <turn|>, which only config.json's eos list names, read as mlx_lm.load reads it.
+        tok.eos_token_ids = [eos] if isinstance(eos, int) else eos
+    return model, _lean_detokenizer(tok), True
 
 
 class StreamingPLE:
@@ -7049,7 +7197,8 @@ _HALF_LAYERS = ("Qwen3NextDecoderLayer", "DecoderLayer", "Qwen2MoeDecoderLayer")
 
 def _halves(layer):
     """(dense, moe) for a layer whose two halves can be run apart, else None: the attention half writes the cache alone, so a repair re-runs the MoE half and leaves the cache as it is."""
-    if DEFER_FULL_REPAIR or type(layer).__name__ not in _HALF_LAYERS:
+    # Gemma 4's layer is also named DecoderLayer but routes on the layer itself, beside its dense mlp, so it has no two halves.
+    if DEFER_FULL_REPAIR or type(layer).__name__ not in _HALF_LAYERS or hasattr(layer, "router"):
         return None
     # Qwen2MoeDecoderLayer has no `is_linear` attribute at all (only the Next/3.6 linear-attention layers do), so getattr's default takes the ordinary self_attn branch, the only one this class has.
     attn = getattr(layer, "linear_attn" if getattr(layer, "is_linear", False)
@@ -8094,6 +8243,30 @@ def install(model, model_path, resident=0, look_m=0, look_depth=1, cache_bias=0.
         _NATIVE.agent.close()
         _NATIVE = None
     native = _NATIVE_ENV if native is None else native
+    if any(_layer_routed(l) for l in model.layers):
+        # Gemma 4: exact routing on Metal, without the levers that rank by residency or roll its sliding-window caches back.
+        if BACKEND != "metal":
+            raise ValueError(f"Gemma 4 MoE streams on Metal only so far, not {BACKEND}")
+        if mtp:
+            raise ValueError("Gemma 4 has no MTP head in this engine")
+        if defer is True:
+            raise ValueError("--defer-mode always: run-ahead cannot roll Gemma 4's sliding-window caches back")
+        print(f"  gemma4: cache bias 0, exact routing (asked {cache_bias:g}); no run-ahead, "
+              f"lookahead or MTP for this family", flush=True)
+        cache_bias, defer, look_m = 0.0, False, 0
+    if any(_layer_fused(l) for l in model.layers):
+        # Inkling 2: exact routing on Metal, without the levers that rank by residency, roll caches back or need an MTP head.
+        if BACKEND != "metal":
+            raise ValueError(f"Inkling 2 streams on Metal only so far, not {BACKEND}")
+        if not _gather_gs():
+            raise ValueError(f"Inkling 2 needs MLX >= 0.32.3 (gather_qmm global_scale), this is {mx.__version__}")
+        if mtp:
+            raise ValueError("Inkling 2's MTP head is not run by this engine")
+        if defer is True:
+            raise ValueError("--defer-mode always: run-ahead cannot roll Inkling 2's caches back")
+        print(f"  inkling2: cache bias 0, exact routing (asked {cache_bias:g}); no run-ahead, "
+              f"lookahead or MTP for this family", flush=True)
+        cache_bias, defer, look_m = 0.0, False, 0
     if (native or _NATIVE_ASKED) and BACKEND not in ("metal", "cuda"):
         print(f"  native: MOE_NATIVE=1 needs Metal or CUDA; the Python path runs on {BACKEND}",
               flush=True)
@@ -8189,15 +8362,32 @@ def install(model, model_path, resident=0, look_m=0, look_depth=1, cache_bias=0.
         if switch is None:
             continue
         key_base = resolve(f"{key_base}.gate_proj")
-        if not isinstance(getattr(switch, "gate_proj", None), QuantizedSwitchLinear):
+        fused = isinstance(switch, _FusedGLU)
+        if not (fused or isinstance(getattr(switch, "gate_proj", None), QuantizedSwitchLinear)):
             continue
         block = _moe_of(layer)
+        if fused:
+            # Inkling 2: the block keeps its router and calls the streaming GLU as its experts, MLX records only.
+            if win is not None or _gguf_types(st.packed, f"{key_base}.gate_proj"):
+                raise ValueError("Inkling 2's experts stream from MLX records only")
+            block = layer.mlp
+            block.top_k = block.gate.top_k
+        elif block is None:
+            # Gemma 4: the layer keeps its router and a RoutedExperts takes the experts' place, MLX affine records only since the EXL3 and GGUF kernels compute SwiGLU.
+            if win is not None or _gguf_types(st.packed, f"{key_base}.gate_proj"):
+                raise ValueError("Gemma 4's GeGLU experts stream from MLX affine records only")
+            block = layer.experts = RoutedExperts(layer.router.config.top_k_experts)
         k = int(getattr(block, "top_k", None) or getattr(block, "k", None)
                 or getattr(block, "num_experts_per_tok", None) or 8)
         block.switch_mlp = StreamingSwitchGLU(
             st, key_base, switch, resident=resident, slots=k)
         block.switch_mlp._exl3 = win
         block.switch_mlp._gguf = _gguf_types(st.packed, f"{key_base}.gate_proj")
+        if isinstance(block, RoutedExperts):
+            block.switch_mlp._stock_experts = switch.gate_proj.weight.shape[0]
+        if fused:
+            block.experts = block.switch_mlp
+            block.switch_mlp._stock_experts = switch.gate_proj.weight.shape[0]
         fused_layers.append(i)
         n += 3
     if _CUDA_COMBINE and fused_layers:

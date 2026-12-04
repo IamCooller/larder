@@ -8,6 +8,7 @@ import time
 
 from engine_args import add_engine_flags, attach_governor, engine_kwargs, finish, memory_sleep
 from moe_stream import StreamingLLM
+import tools as toolfmt
 
 
 def build_parser():
@@ -200,9 +201,19 @@ def main():
                        {"role": "user", "content": user}])
                    if args.pause_draft is not None
                    else llm.stream(user))
+            # Inkling 2's message markers never print: its reasoning goes out dimmed and its answer as it is.
+            split = toolfmt.ThinkSplit(llm.marks) if getattr(llm, "marks", None) else None
             for piece in gen:
-                print(piece, end="", flush=True)
+                if split is None:
+                    print(piece, end="", flush=True)
+                else:
+                    for dim, text in zip((True, False), split.feed(piece)):
+                        if text:
+                            print(f"\033[2m{text}\033[0m" if dim else text, end="", flush=True)
                 reply.append(piece)
+            for dim, text in zip((True, False), split.flush() if split else ()):
+                if text:
+                    print(f"\033[2m{text}\033[0m" if dim else text, end="", flush=True)
             committed[0] = list(llm.history)
         finally:
             busy.release()
