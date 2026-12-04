@@ -280,6 +280,8 @@ def part1(src, out):
     glus = stream_fast.glus_of(model)
     assert len(glus) == LAYERS and stream_fast.top_k_of(model) == K
     assert stream_fast.n_experts_of(model) == E
+    # Its sliding caches sit inside CacheLists, which the window check must see through.
+    assert moe_stream._windowed(model.make_cache())
     r0 = stream_fast.STATS["rows_read"]
     check_same(ref, drive(model), "python path")
     assert stream_fast.STATS["rows_read"] > r0

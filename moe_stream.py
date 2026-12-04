@@ -54,7 +54,7 @@ def _has_recurrent(cache):
 
 def _windowed(cache):
     """Whether a cache has sliding-window layers, which past their window cannot give positions back."""
-    return any(isinstance(c, RotatingKVCache) for c in cache)
+    return any(isinstance(c, RotatingKVCache) for c in stream_fast._flat(cache))
 
 
 def _mlx_prefill_step(lib=generate_step):
