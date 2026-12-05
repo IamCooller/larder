@@ -90,6 +90,8 @@ def check_find_switch():
     sw, key = stream_fast.find_switch_mlp(mix.layers[0], 0)
     assert sw is mix.layers[0].block_sparse_moe.switch_mlp
     assert key == "model.layers.0.block_sparse_moe.switch_mlp"
+    # Its layers have no mlp, which the Inkling 2 pass line must skip, not trip on.
+    assert stream_fast.prefill_line(mix) is None
     dense = qwen3.Model(qwen3.ModelArgs(
         model_type="qwen3", hidden_size=16, num_hidden_layers=1, intermediate_size=32,
         num_attention_heads=2, rms_norm_eps=1e-6, vocab_size=32, num_key_value_heads=1,

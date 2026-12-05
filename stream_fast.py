@@ -526,7 +526,7 @@ def prefill_line(model, widths=(1024, 2048)):
     sets whole_layer_bytes counts."""
     global CACHE_ONLY
     layers = model.layers
-    if not layers or not all(getattr(getattr(l, "mlp", None), "experts", None) is getattr(l.mlp, "switch_mlp", 0)
+    if not layers or not all(getattr(m := getattr(l, "mlp", None), "experts", None) is getattr(m, "switch_mlp", 0)
                              for l in layers):
         return None
     cfg = getattr(getattr(model, "args", None), "text_config", None)
